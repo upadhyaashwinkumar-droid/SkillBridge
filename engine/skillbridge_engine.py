@@ -324,13 +324,47 @@ class SkillBridgeEngine:
 
         course_names = courses["course_name"].tolist()
 
-        def find_sid(query):
-            _match = re.search(r"\bSTU\d{4}\b", query, re.I)
+        # Build dynamic student ID matcher from the loaded dataset's ID format
+        _id_prefixes = sorted(
+            {
+                m.group(1).upper()
+                for idx in stu.index
+                if (m := re.match(r"^([A-Za-z]+)\d+$", str(idx).strip()))
+            },
+            key=len,
+            reverse=True,
+        ) or ["STU"]
+        _id_widths = [
+            len(m.group(1))
+            for idx in stu.index
+            if (m := re.match(r"^[A-Za-z]+(\d+)$", str(idx).strip()))
+        ]
+        _default_id_width = max(_id_widths) if _id_widths else 4
+        _prefix_pattern = "|".join(re.escape(p) for p in _id_prefixes)
+        _sid_regex = re.compile(rf"\b({_prefix_pattern})(\d+)\b", re.I)
+
+        def find_sid_info(query):
+            """Return (resolved_sid_or_token, exists_in_dataset)."""
+            _match = _sid_regex.search(query)
             if _match:
-                return _match.group().upper()
+                prefix = _match.group(1).upper()
+                digits = _match.group(2)
+                exact = f"{prefix}{digits}"
+                if exact in stu.index:
+                    return exact, True
+                padded = f"{prefix}{digits.zfill(_default_id_width)}"
+                if padded in stu.index:
+                    return padded, True
+                return exact, False
             _lower = query.lower()
             _hits = [sid for sid, row in stu.iterrows() if row["student_name"].lower() in _lower]
-            return _hits[0] if len(_hits) == 1 else None
+            if len(_hits) == 1:
+                return _hits[0], True
+            return None, False
+
+        def find_sid(query):
+            resolved, exists = find_sid_info(query)
+            return resolved if exists else None
 
         def find_course(query):
             _lower = query.lower()
@@ -369,7 +403,7 @@ class SkillBridgeEngine:
 
         def solve_final(query):
             q = query.lower()
-            sid = find_sid(query)
+            sid, sid_exists = find_sid_info(query)
             course = find_course(query)
             batch = find_batch(query)
 
@@ -547,6 +581,108 @@ class SkillBridgeEngine:
 
                 if 'overall grade' in q or 'composite academic score' in q:
                     return out(s.grade, 0, s.grade)
+
+                # General deterministic student-specific queries (reusing computed student metrics)
+                mentor_row = mentors.loc[mentors["mentor_id"].eq(s.mentor_id)]
+                mentor_name = (
+                    str(mentor_row["mentor_name"].iloc[0])
+                    if not mentor_row.empty
+                    else "Unknown"
+                )
+                mentor_dept = (
+                    str(mentor_row["department"].iloc[0])
+                    if not mentor_row.empty
+                    else ""
+                )
+                alert_label = ALERT_LABELS.get(int(s.alert), str(s.alert))
+                student_record = {
+                    "student_id": str(sid),
+                    "student_name": str(s.student_name),
+                    "batch": str(s.batch),
+                    "course_name": str(s.course_name),
+                    "current_module": int(s.current_module),
+                    "mentor_id": str(s.mentor_id),
+                    "weighted_attendance_pct": round(float(s.weighted_att), 2),
+                    "grade": round(float(s.grade), 2),
+                    "alert": alert_label,
+                }
+
+                def pack_student(display_answer, lookup_val, rule_val=0.0, final_val=None):
+                    return {
+                        "answerable": 1,
+                        "lookup_value": round(float(lookup_val), 2),
+                        "rule_value": round(float(rule_val), 2),
+                        "final_answer": round(
+                            float(lookup_val if final_val is None else final_val), 2
+                        ),
+                        "records": [student_record],
+                        "display_answer": display_answer,
+                    }
+
+                if "attendance" in q:
+                    return pack_student(
+                        f"{s.student_name} ({sid}) has {s.weighted_att:.2f}% weighted attendance "
+                        f"({s.simple_att:.2f}% simple attendance).",
+                        s.weighted_att,
+                    )
+
+                if any(term in q for term in ("grade", "grades", "score", "marks")):
+                    return pack_student(
+                        f"{s.student_name} ({sid}) has an overall grade of {s.grade:.2f} "
+                        f"(Quiz: {s.quiz_avg:.2f}, Assignment: {s.assignment_avg:.2f}, "
+                        f"Project: {s.project_avg:.2f}, Exam: {s.exam_avg:.2f}; "
+                        f"Passing grade: {int(s.passing_grade)}).",
+                        s.grade,
+                        s.passing_grade,
+                        s.grade,
+                    )
+
+                if "course" in q or "enrolled" in q:
+                    return pack_student(
+                        f"{s.student_name} ({sid}) is enrolled in {s.course_name} ({s.course_enrolled}), "
+                        f"currently on module {int(s.current_module)} of {int(s.total_modules)}.",
+                        s.current_module,
+                        s.total_modules,
+                        s.current_module,
+                    )
+
+                if "mentor" in q:
+                    dept_suffix = f" ({mentor_dept})" if mentor_dept else ""
+                    return pack_student(
+                        f"{s.student_name} ({sid}) is mentored by {mentor_name} "
+                        f"(ID: {s.mentor_id}){dept_suffix}.",
+                        s.grade,
+                    )
+
+                if "alert" in q:
+                    return pack_student(
+                        f"{s.student_name} ({sid}) has {alert_label} alert status "
+                        f"(Grade: {s.grade:.2f}, Weighted attendance: {s.weighted_att:.2f}%).",
+                        s.grade,
+                        s.weighted_att,
+                        s.alert,
+                    )
+
+                return pack_student(
+                    f"{s.student_name} ({sid}) — Batch: {s.batch} | Course: {s.course_name} "
+                    f"(Module {int(s.current_module)}/{int(s.total_modules)}) | "
+                    f"Mentor: {mentor_name} ({s.mentor_id}) | "
+                    f"Weighted Attendance: {s.weighted_att:.2f}% | "
+                    f"Grade: {s.grade:.2f} | Alert: {alert_label}.",
+                    s.grade,
+                    s.weighted_att,
+                    s.grade,
+                )
+
+            if sid and not sid_exists:
+                return {
+                    "answerable": 1,
+                    "lookup_value": -1.0,
+                    "rule_value": -1.0,
+                    "final_answer": -1.0,
+                    "records": [],
+                    "display_answer": f"Student ID {sid} was not found in the loaded dataset.",
+                }
 
             # Aggregate/group queries
             group = stu.copy()

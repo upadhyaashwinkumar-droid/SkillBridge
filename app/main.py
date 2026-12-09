@@ -452,6 +452,9 @@ try:
                                     "student_id": "Student ID",
                                     "student_name": "Student Name",
                                     "weighted_attendance_pct": "Weighted Attendance %",
+                                    "grade": "Grade",
+                                    "current_module": "Current Module",
+                                    "mentor_id": "Mentor ID",
                                     "batch": "Batch",
                                     "course_name": "Course",
                                     "alert": "Alert",
@@ -463,7 +466,11 @@ try:
                                     "Weighted Attendance %": st.column_config.NumberColumn(
                                         "Weighted Attendance %",
                                         format="%.2f%%",
-                                    )
+                                    ),
+                                    "Grade": st.column_config.NumberColumn(
+                                        "Grade",
+                                        format="%.2f",
+                                    ),
                                 },
                                 hide_index=True,
                                 alt="Student records matching the AI assistant query",
