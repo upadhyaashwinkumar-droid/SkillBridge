@@ -8,6 +8,15 @@ import streamlit as st
 BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
+from engine.dataset_manager import (
+    REQUIRED_DATASET_FILES,
+    extract_uploaded_csvs_from_files,
+    extract_uploaded_csvs_from_zip,
+    get_active_data_dir,
+    get_dataset_metadata,
+    save_dataset_atomically,
+    validate_dataset_bundle,
+)
 from engine.skillbridge_engine import SkillBridgeEngine
 DATA_DIR = BASE_DIR / "Dataset"
 POLICY_DIR = BASE_DIR / "Policy Documents"
@@ -46,10 +55,11 @@ st.set_page_config(
 
 
 @st.cache_data(ttl="1h")
-def load_data() -> dict[str, pd.DataFrame]:
+def load_data(data_dir_str: str | None = None) -> dict[str, pd.DataFrame]:
+    active_dir = Path(data_dir_str) if data_dir_str else get_active_data_dir(DATA_DIR)
     data: dict[str, pd.DataFrame] = {}
     for name, filename in DATA_FILES.items():
-        path = DATA_DIR / filename
+        path = active_dir / filename
         if not path.exists():
             raise FileNotFoundError(f"Missing dataset: {filename}")
         df = pd.read_csv(path)
@@ -159,11 +169,13 @@ def load_policies() -> list[tuple[str, str]]:
         policies.append((path.stem.replace("_", " ").title(), path.read_text(encoding="utf-8")))
     return policies
 @st.cache_resource
-def load_skillbridge_engine():
-    return SkillBridgeEngine()
+def load_skillbridge_engine(data_dir_str: str | None = None):
+    active_dir = Path(data_dir_str) if data_dir_str else get_active_data_dir(DATA_DIR)
+    return SkillBridgeEngine(data_dir=active_dir)
 
 try:
-    data = load_data()
+    active_data_dir = get_active_data_dir(DATA_DIR)
+    data = load_data(str(active_data_dir))
     students = data["Students"]
     courses = data["Courses"]
     mentors = data["Mentors"]
@@ -234,12 +246,13 @@ try:
         red_count = int((filtered["alert"] == "Red").sum())
         st.metric("Red alerts", f"{red_count:,}", border=True)
 
-    overview_tab, students_tab, policies_tab, assistant_tab = st.tabs(
+    overview_tab, students_tab, policies_tab, assistant_tab, dataset_tab = st.tabs(
     [
         ":material/analytics: Overview",
         ":material/group: Students",
         ":material/menu_book: Policies",
         ":material/smart_toy: AI Assistant",
+        ":material/upload_file: Dataset Manager",
     ]
 )
 
@@ -422,7 +435,7 @@ try:
             else:
                 try:
                     with st.spinner("SkillBridge is thinking..."):
-                        engine = load_skillbridge_engine()
+                        engine = load_skillbridge_engine(str(active_data_dir))
                         result = engine.answer(question)
 
                     st.subheader("Answer")
@@ -505,6 +518,151 @@ try:
                 except Exception as error:
                     st.error("The AI engine encountered an error.")
                     st.exception(error)
+
+    with dataset_tab:
+        st.subheader("Dataset manager")
+        st.write(
+            "Upload a complete set of academic CSV files (individually or as a ZIP archive) "
+            "to validate, preview, and replace the active SkillBridge dataset."
+        )
+
+        if "dataset_upload_success" in st.session_state:
+            st.success(st.session_state.pop("dataset_upload_success"))
+
+        metadata = get_dataset_metadata(active_data_dir)
+        with st.container(border=True):
+            st.markdown(f"**Active dataset directory:** `{active_data_dir}`")
+            if metadata:
+                st.caption(
+                    f"Last replaced (UTC): {metadata.get('updated_at_utc', 'Unknown')} "
+                    f"(source: {metadata.get('source', 'upload')})"
+                )
+            current_counts = pd.DataFrame(
+                [
+                    {"File": DATA_FILES[label], "Rows": len(df)}
+                    for label, df in data.items()
+                ]
+            )
+            st.dataframe(
+                current_counts,
+                hide_index=True,
+                width="content",
+                alt="Row counts of the currently active dataset CSV files",
+            )
+            st.info(
+                "Uploaded datasets are saved persistently to the active dataset directory "
+                "for the running app instance. On Streamlit Community Cloud, local container "
+                "storage is ephemeral and resets on app restarts or redeployments unless "
+                "SKILLBRIDGE_DATA_DIR points to mounted persistent storage."
+            )
+
+        upload_mode = st.segmented_control(
+            "Upload format",
+            ["ZIP archive", "Individual CSV files"],
+            default="ZIP archive",
+            key="dataset_upload_mode",
+        )
+
+        extracted_files: dict[str, bytes] = {}
+        extraction_errors: list[str] = []
+        source_label = "upload"
+
+        if upload_mode == "ZIP archive":
+            zip_file = st.file_uploader(
+                "Upload dataset ZIP archive",
+                type=["zip"],
+                key="dataset_zip_uploader",
+                help=(
+                    "ZIP archive containing all 5 required CSV files: "
+                    + ", ".join(REQUIRED_DATASET_FILES)
+                ),
+            )
+            if zip_file is not None:
+                source_label = f"zip:{zip_file.name}"
+                extracted_files, extraction_errors = extract_uploaded_csvs_from_zip(
+                    zip_file.getvalue()
+                )
+        else:
+            csv_files = st.file_uploader(
+                "Upload all 5 required CSV files",
+                type=["csv"],
+                accept_multiple_files=True,
+                key="dataset_csv_uploader",
+                help="Select students.csv, courses.csv, mentors.csv, assessments.csv, and attendance.csv.",
+            )
+            if csv_files:
+                source_label = "csv_files"
+                extracted_files, extraction_errors = extract_uploaded_csvs_from_files(
+                    csv_files
+                )
+
+        if extraction_errors:
+            for err in extraction_errors:
+                st.error(err)
+        elif extracted_files:
+            preview_dfs, val_errors, val_warnings = validate_dataset_bundle(extracted_files)
+            if val_errors:
+                for err in val_errors:
+                    st.error(err)
+            else:
+                st.success("All 5 dataset files passed schema, type, and integrity validation.")
+                for warn in val_warnings:
+                    st.warning(warn)
+
+                summary_rows = pd.DataFrame(
+                    [
+                        {
+                            "File": name,
+                            "Rows": len(preview_dfs[name]),
+                            "Columns": len(preview_dfs[name].columns),
+                        }
+                        for name in REQUIRED_DATASET_FILES
+                    ]
+                )
+                st.dataframe(
+                    summary_rows,
+                    hide_index=True,
+                    width="content",
+                    alt="Summary of validated uploaded CSV files",
+                )
+
+                preview_choice = st.selectbox(
+                    "Preview uploaded file",
+                    list(REQUIRED_DATASET_FILES),
+                    key="dataset_preview_table",
+                )
+                st.dataframe(
+                    preview_dfs[preview_choice].head(10),
+                    hide_index=True,
+                    alt="Preview of the first 10 rows of the selected uploaded CSV file",
+                )
+
+                confirm_replace = st.checkbox(
+                    "I confirm I want to replace the active dataset with these uploaded files.",
+                    key="confirm_dataset_replace",
+                )
+                if st.button(
+                    "Apply and reload dataset",
+                    type="primary",
+                    disabled=not confirm_replace,
+                    key="apply_dataset_button",
+                ):
+                    try:
+                        save_dataset_atomically(
+                            extracted_files,
+                            target_dir=active_data_dir,
+                            source_label=source_label,
+                        )
+                        load_data.clear()
+                        build_student_summary.clear()
+                        engine = load_skillbridge_engine(str(active_data_dir))
+                        engine.reload_dataset(active_data_dir)
+                        st.session_state["dataset_upload_success"] = (
+                            "Active dataset replaced, metrics recalculated, and AI engine reloaded."
+                        )
+                        st.rerun()
+                    except Exception as error:
+                        st.error(f"Failed to replace dataset: {error}")
 
 except Exception as error:
     st.error("Unable to load the SkillBridge dashboard", icon=":material/error:")

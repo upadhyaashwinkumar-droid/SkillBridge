@@ -18,6 +18,8 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai.errors import ServerError
 
+from engine.dataset_manager import get_active_data_dir
+
 load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -60,8 +62,9 @@ REQUIRED_DATASET_COLUMNS = {
 
 class SkillBridgeEngine:
     @staticmethod
-    def _load_dataset_csv(filename: str) -> pd.DataFrame:
-        path = DATA_DIR / filename
+    def _load_dataset_csv(filename: str, data_dir: Path | None = None) -> pd.DataFrame:
+        target_dir = Path(data_dir) if data_dir is not None else DATA_DIR
+        path = target_dir / filename
         if not path.exists():
             raise FileNotFoundError(f"Missing required dataset file: {filename}")
         df = pd.read_csv(path)
@@ -73,12 +76,9 @@ class SkillBridgeEngine:
             )
         return df
 
-    def __init__(self):
-        self.students_df = self._load_dataset_csv("students.csv")
-        self.courses_df = self._load_dataset_csv("courses.csv")
-        self.mentors_df = self._load_dataset_csv("mentors.csv")
-        self.assessments_df = self._load_dataset_csv("assessments.csv")
-        self.attendance_df = self._load_dataset_csv("attendance.csv")
+    def __init__(self, data_dir: Path | str | None = None):
+        self.data_dir = Path(data_dir) if data_dir is not None else get_active_data_dir(DATA_DIR)
+        self._load_all_datasets()
 
         self.policy_docs = {
             path.name: path.read_text(encoding="utf-8")
@@ -97,6 +97,20 @@ class SkillBridgeEngine:
             except Exception as error:
                 self.policy_index_error = f"{type(error).__name__}: {error}"
 
+        self._build_structured_engine()
+
+    def _load_all_datasets(self):
+        self.students_df = self._load_dataset_csv("students.csv", self.data_dir)
+        self.courses_df = self._load_dataset_csv("courses.csv", self.data_dir)
+        self.mentors_df = self._load_dataset_csv("mentors.csv", self.data_dir)
+        self.assessments_df = self._load_dataset_csv("assessments.csv", self.data_dir)
+        self.attendance_df = self._load_dataset_csv("attendance.csv", self.data_dir)
+
+    def reload_dataset(self, data_dir: Path | str | None = None):
+        """Reload CSV datasets from disk and recompute structured metrics without rebuilding FAISS."""
+        if data_dir is not None:
+            self.data_dir = Path(data_dir)
+        self._load_all_datasets()
         self._build_structured_engine()
 
     def _chunk_policy_documents(self, documents, max_chars=1400, overlap=180):
