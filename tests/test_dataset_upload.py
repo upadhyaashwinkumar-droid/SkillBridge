@@ -222,6 +222,14 @@ class TestDatasetManager(unittest.TestCase):
         _, missing_errors = extract_uploaded_csvs_from_zip(_make_zip_bytes(partial))
         self.assertTrue(any("attendance.csv" in e for e in missing_errors))
 
+    def test_oversized_zip_is_rejected_before_member_reads(self):
+        zip_bytes = _make_zip_bytes(_build_sample_csv_bytes())
+        with patch("engine.dataset_manager.MAX_UNCOMPRESSED_ZIP_BYTES", 1):
+            with patch("zipfile.ZipFile.read", side_effect=AssertionError("ZIP member read")):
+                extracted, errors = extract_uploaded_csvs_from_zip(zip_bytes)
+        self.assertEqual(extracted, {})
+        self.assertTrue(any("maximum uncompressed size" in error for error in errors))
+
     def test_invalid_columns_duplicates_and_types_rejected(self):
         bad_cols = _build_sample_csv_bytes()
         bad_cols["mentors.csv"] = b"mentor_id,mentor_name\nMNT001,Dr. Test\n"
@@ -266,7 +274,10 @@ class TestDatasetManager(unittest.TestCase):
             save_dataset_atomically(sample, target_dir=data_dir, source_label="v1")
 
             with patch.dict(os.environ, {"GOOGLE_API_KEY": ""}, clear=False):
-                engine = SkillBridgeEngine(data_dir=data_dir)
+                import streamlit as st
+
+                with patch.object(st, "secrets", {}):
+                    engine = SkillBridgeEngine(data_dir=data_dir)
                 self.assertEqual(engine.student_count, 2)
                 red_res = engine.answer("How many students have a Red alert?")
                 self.assertEqual(red_res["final_answer"], 1.0)
@@ -310,12 +321,17 @@ class TestDatasetManager(unittest.TestCase):
 
 class TestDatasetManagerUI(unittest.TestCase):
     def test_streamlit_dataset_upload_and_reload(self):
+        import streamlit as st
+
         with tempfile.TemporaryDirectory() as tmp:
             active_dir = Path(tmp) / "Dataset"
             shutil.copytree("Dataset", active_dir)
 
             app_path = str(Path(__file__).resolve().parent.parent / "app" / "main.py")
-            with patch.dict(os.environ, {"SKILLBRIDGE_DATA_DIR": str(active_dir)}, clear=False):
+            with patch.dict(os.environ, {"SKILLBRIDGE_DATA_DIR": str(active_dir), "GOOGLE_API_KEY": ""}, clear=False):
+                secrets_patch = patch.object(st, "secrets", {})
+                secrets_patch.start()
+                self.addCleanup(secrets_patch.stop)
                 at = AppTest.from_file(app_path, default_timeout=30).run()
                 self.assertFalse(at.exception)
                 self.assertEqual(at.metric[0].value, "800")

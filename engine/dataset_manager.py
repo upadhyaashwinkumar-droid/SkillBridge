@@ -19,6 +19,7 @@ import pandas as pd
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = BASE_DIR / "Dataset"
 METADATA_FILENAME = "dataset_metadata.json"
+MAX_UNCOMPRESSED_ZIP_BYTES = 100 * 1024 * 1024
 
 REQUIRED_DATASET_FILES = (
     "students.csv",
@@ -122,7 +123,15 @@ def extract_uploaded_csvs_from_zip(zip_bytes: bytes) -> tuple[dict[str, bytes], 
 
     try:
         with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
-            for info in archive.infolist():
+            members = archive.infolist()
+            uncompressed_size = sum(info.file_size for info in members)
+            if uncompressed_size > MAX_UNCOMPRESSED_ZIP_BYTES:
+                return {}, [
+                    "ZIP archive exceeds the maximum uncompressed size "
+                    f"of {MAX_UNCOMPRESSED_ZIP_BYTES} bytes."
+                ]
+
+            for info in members:
                 if info.is_dir():
                     continue
                 member_path = Path(info.filename)

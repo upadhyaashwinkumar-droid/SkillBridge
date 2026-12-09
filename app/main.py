@@ -9,6 +9,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))
 
 from engine.dataset_manager import (
+    MAX_UNCOMPRESSED_ZIP_BYTES,
     REQUIRED_DATASET_FILES,
     extract_uploaded_csvs_from_files,
     extract_uploaded_csvs_from_zip,
@@ -18,6 +19,7 @@ from engine.dataset_manager import (
     validate_dataset_bundle,
 )
 from engine.skillbridge_engine import SkillBridgeEngine
+from engine.student_metrics import ALERT_LABELS, calculate_student_metrics
 DATA_DIR = BASE_DIR / "Dataset"
 POLICY_DIR = BASE_DIR / "Policy Documents"
 REFERENCE_DATE = pd.Timestamp("2025-01-15")
@@ -80,52 +82,12 @@ def build_student_summary(
     assessments: pd.DataFrame,
     attendance: pd.DataFrame,
 ) -> pd.DataFrame:
-    weights = {"quiz": 0.20, "assignment": 0.30, "project": 0.25, "exam": 0.25}
-
-    assessment_totals = (
-        assessments.groupby(["student_id", "type"], as_index=False)
-        .agg(scored=("scored", "sum"), max_score=("max_score", "sum"))
-    )
-    assessment_totals["component_average"] = (
-        assessment_totals["scored"] / assessment_totals["max_score"].replace(0, pd.NA)
-    ).fillna(0) * 100
-    grade_table = assessment_totals.pivot(
-        index="student_id", columns="type", values="component_average"
-    ).reindex(columns=["quiz", "assignment", "project", "exam"]).fillna(0)
-
-    grade = pd.Series(0.0, index=grade_table.index)
-    for component, weight in weights.items():
-        grade = grade + grade_table[component] * weight
-    grades = grade.rename("grade").reset_index()
-
-    attendance = attendance.copy()
-    session_weights = {"lab": 1.5, "lecture": 1.0, "mentoring": 1.0}
-    attendance["weight"] = attendance["session_type"].map(session_weights).fillna(1.0)
-    attendance["present_credit"] = attendance["weight"].where(
-        attendance["status"].eq("present"), 0.0
-    )
-    attendance["present_credit"] = attendance["present_credit"].where(
-        ~attendance["status"].eq("late"),
-        attendance["weight"] * 0.5,
-    )
-    attendance_summary = attendance.groupby("student_id").agg(
-        weighted_present=("present_credit", "sum"),
-        weighted_total=("weight", "sum"),
-    )
-    attendance_summary["weighted_attendance_pct"] = (
-        attendance_summary["weighted_present"]
-        / attendance_summary["weighted_total"].replace(0, pd.NA)
-    ).fillna(0) * 100
-    attendance_summary = attendance_summary["weighted_attendance_pct"].rename(
-        "weighted_attendance_pct"
-    ).reset_index()
-
     summary = students.merge(courses, left_on="course_enrolled", right_on="course_id", how="left")
     summary = summary.merge(mentors, on="mentor_id", how="left")
-    summary = summary.merge(grades, on="student_id", how="left")
-    summary = summary.merge(attendance_summary, on="student_id", how="left")
-    summary["grade"] = summary["grade"].fillna(0)
-    summary["weighted_attendance_pct"] = summary["weighted_attendance_pct"].fillna(0)
+    metrics = calculate_student_metrics(students, assessments, attendance).rename(
+        columns={"weighted_att": "weighted_attendance_pct"}
+    )
+    summary = summary.merge(metrics.reset_index(), on="student_id", how="left")
 
     summary["enrollment_date"] = pd.to_datetime(summary["enrollment_date"])
     weeks_since_enrollment = (REFERENCE_DATE - summary["enrollment_date"]).dt.days / 7
@@ -148,16 +110,7 @@ def build_student_summary(
         summary["current_module"] / summary["total_modules"].replace(0, pd.NA)
     ).fillna(0) * 100
 
-    def alert_status(row: pd.Series) -> str:
-        if row["grade"] < 50 or row["weighted_attendance_pct"] < 60:
-            return "Red"
-        if row["grade"] < 65 or row["weighted_attendance_pct"] < 70:
-            return "Yellow"
-        if row["grade"] >= 75 and row["weighted_attendance_pct"] >= 75:
-            return "Green"
-        return "Orange"
-
-    summary["alert"] = summary.apply(alert_status, axis=1)
+    summary["alert"] = summary["alert"].map(ALERT_LABELS)
     summary["passing"] = summary["grade"] >= summary["passing_grade"]
     return summary
 
@@ -519,7 +472,8 @@ try:
                         elif not result.get("policy_answer_error"):
                             st.warning(
                                 "Policy search is unavailable. "
-                                "Check the Gemini configuration in .env."
+                                "Configure GOOGLE_API_KEY as an environment variable "
+                                "or in Streamlit secrets."
                             )
 
                 except Exception as error:
@@ -582,6 +536,8 @@ try:
                 help=(
                     "ZIP archive containing all 5 required CSV files: "
                     + ", ".join(REQUIRED_DATASET_FILES)
+                    + f". Maximum uncompressed size: "
+                    f"{MAX_UNCOMPRESSED_ZIP_BYTES // (1024 * 1024)} MiB."
                 ),
             )
             if zip_file is not None:

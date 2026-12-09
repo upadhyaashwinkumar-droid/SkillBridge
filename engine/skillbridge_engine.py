@@ -19,6 +19,7 @@ from google import genai
 from google.genai.errors import ServerError
 
 from engine.dataset_manager import get_active_data_dir
+from engine.student_metrics import ALERT_LABELS, calculate_student_metrics, classify_alert
 
 load_dotenv()
 
@@ -29,12 +30,21 @@ EMBED_MODEL = "gemini-embedding-001"
 GENERATION_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
 
-ALERT_LABELS = {
-    1: "Red",
-    2: "Yellow",
-    3: "Orange",
-    4: "Green",
-}
+def _get_google_api_key() -> str | None:
+    """Read the Gemini key from the environment, falling back to Streamlit secrets."""
+    environment_key = os.getenv("GOOGLE_API_KEY", "").strip()
+    if environment_key:
+        return environment_key
+
+    import streamlit as st
+    from streamlit.errors import StreamlitSecretNotFoundError
+
+    try:
+        secret_key = st.secrets.get("GOOGLE_API_KEY", "")
+    except StreamlitSecretNotFoundError:
+        return None
+    return secret_key.strip() if isinstance(secret_key, str) and secret_key.strip() else None
+
 
 REQUIRED_DATASET_COLUMNS = {
     "students.csv": [
@@ -85,7 +95,7 @@ class SkillBridgeEngine:
             for path in POLICY_DIR.glob("*.md")
         }
 
-        api_key = os.getenv("GOOGLE_API_KEY")
+        api_key = _get_google_api_key()
         self.gemini_client = genai.Client(api_key=api_key) if api_key else None
         self.faiss_index = None
         self.policy_chunks = []
@@ -229,58 +239,14 @@ class SkillBridgeEngine:
         courses = courses_df.copy()
         mentors = mentors_df.copy()
 
-        # Parse dates once
         students["enrollment_date"] = pd.to_datetime(students["enrollment_date"])
         assess["due_date"] = pd.to_datetime(assess["due_date"])
         assess["submitted_date"] = pd.to_datetime(assess["submitted_date"])
         att["date"] = pd.to_datetime(att["date"])
 
-        # Component averages are pooled by total scored / total max_score.
-        # Keep full precision here; round only the final output values.
-        stu = students.set_index("student_id").copy()
-        for _kind in ["quiz", "assignment", "project", "exam"]:
-            _part = assess[assess["type"].eq(_kind)].groupby("student_id")[["scored", "max_score"]].sum()
-            stu[_kind + "_avg"] = (100 * _part["scored"] / _part["max_score"]).reindex(stu.index).fillna(0.0)
-
-        stu["grade"] = (
-            stu["quiz_avg"] * 0.20
-            + stu["assignment_avg"] * 0.30
-            + stu["project_avg"] * 0.25
-            + stu["exam_avg"] * 0.25
+        stu = students.set_index("student_id").join(
+            calculate_student_metrics(students, assess, att)
         )
-
-        # Attendance metrics: lab weight 1.5; late receives half credit.
-        att["weight"] = att["session_type"].map({"lab": 1.5, "lecture": 1.0, "mentoring": 1.0})
-        att["credit"] = att["status"].map({"present": 1.0, "late": 0.5, "absent": 0.0})
-
-        def _attendance_features(group):
-            result = {
-                "weighted_att": 100 * (group["weight"] * group["credit"]).sum() / group["weight"].sum(),
-                "simple_att": 100 * group["credit"].mean(),
-                "attendance_count": len(group),
-                "weighted_num": (group["weight"] * group["credit"]).sum(),
-                "weighted_den": group["weight"].sum(),
-            }
-            for _session in ["lecture", "lab", "mentoring"]:
-                _subset = group[group["session_type"].eq(_session)]
-                result[_session + "_att"] = 100 * _subset["credit"].mean() if len(_subset) else 0.0
-
-            _statuses = group.sort_values("date")["status"].tolist()
-            _current = 0
-            _maximum = 0
-            for _status in _statuses:
-                if _status == "absent":
-                    _current += 1
-                    _maximum = max(_maximum, _current)
-                else:
-                    _current = 0
-            result["max_consecutive_absent"] = _maximum
-            return pd.Series(result)
-
-        _att_features = att.groupby("student_id").apply(_attendance_features, include_groups=False)
-        stu = stu.join(_att_features)
-        stu["weighted_att"] = stu["weighted_att"].fillna(0.0)
-        stu["simple_att"] = stu["simple_att"].fillna(0.0)
 
         # Submission delay is submitted_date minus due_date, in calendar days.
         assess["delay_days"] = (assess["submitted_date"] - assess["due_date"]).dt.days
@@ -299,13 +265,7 @@ class SkillBridgeEngine:
         def alert(row, grade=None, attendance=None):
             _grade = row.grade if grade is None else grade
             _attendance = row.weighted_att if attendance is None else attendance
-            if _grade < 50 or _attendance < 60:
-                return 1  # Red
-            if _grade < 65 or _attendance < 70:
-                return 2  # Yellow
-            if _grade >= 75 and _attendance >= 75:
-                return 4  # Green
-            return 3  # Orange
+            return classify_alert(_grade, _attendance)
 
         def _progress_code(row):
             _expected = row.expected_module
@@ -318,7 +278,6 @@ class SkillBridgeEngine:
                 return 3
             return 4
 
-        stu["alert"] = stu.apply(alert, axis=1)
         stu["parent_priority"] = stu["alert"]
         stu["progress_status"] = stu.apply(_progress_code, axis=1)
 
@@ -369,7 +328,22 @@ class SkillBridgeEngine:
         def find_course(query):
             _lower = query.lower()
             _hits = [name for name in course_names if name.lower() in _lower]
-            return sorted(_hits, key=len, reverse=True)[0] if _hits else None
+            if _hits:
+                return sorted(_hits, key=len, reverse=True)[0]
+            for _, row in courses.iterrows():
+                if str(row["course_id"]).lower() in _lower:
+                    return row["course_name"]
+            return None
+
+        def find_mentor(query):
+            _lower = query.lower()
+            for _, row in mentors.iterrows():
+                if (
+                    str(row["mentor_id"]).lower() in _lower
+                    or str(row["mentor_name"]).lower() in _lower
+                ):
+                    return row
+            return None
 
         def find_batch(query):
             _match = re.search(r"BATCH-\d{4}-[AB]", query, re.I)
@@ -412,6 +386,14 @@ class SkillBridgeEngine:
 
             def out_scope():
                 return pack(0)
+
+            def structured_records(records, display_answer):
+                count = len(records)
+                return {
+                    **pack(1, count, 0, count),
+                    "records": records,
+                    "display_answer": display_answer,
+                }
 
             # Explicitly out-of-scope attributes not present in any supplied source
             unsupported = [
@@ -684,6 +666,35 @@ class SkillBridgeEngine:
                     "display_answer": f"Student ID {sid} was not found in the loaded dataset.",
                 }
 
+            # Course and mentor catalog queries return the source CSV records.
+            if (
+                re.search(r"\b(?:list|show|display|get)\s+(?:me\s+)?(?:all\s+)?courses\b", q)
+                or "what courses are available" in q
+            ):
+                records = courses.to_dict(orient="records")
+                return structured_records(records, f"Found {len(records)} course records.")
+            if course and "course" in q and any(
+                term in q for term in ("detail", "information", "about")
+            ):
+                row = courses[courses["course_name"].eq(course)]
+                records = row.to_dict(orient="records")
+                return structured_records(records, f"Found {len(records)} course record(s).")
+
+            mentor = find_mentor(query)
+            if (
+                re.search(r"\b(?:list|show|display|get)\s+(?:me\s+)?(?:all\s+)?mentors\b", q)
+                or "who are the mentors" in q
+            ):
+                records = mentors.to_dict(orient="records")
+                return structured_records(records, f"Found {len(records)} mentor records.")
+            if mentor is not None and any(
+                term in q for term in ("detail", "information", "about")
+            ):
+                records = mentors[mentors["mentor_id"].eq(mentor["mentor_id"])].to_dict(
+                    orient="records"
+                )
+                return structured_records(records, f"Found {len(records)} mentor record(s).")
+
             # Aggregate/group queries
             group = stu.copy()
             if batch:
@@ -723,10 +734,6 @@ class SkillBridgeEngine:
             if 'percentage of students' in q and 'currently passing' in q:
                 n = int((group.grade >= group.passing_grade).sum())
                 return out(n, len(group), 100*n/len(group) if len(group) else 0)
-
-            if 'how many students' in q and 'red alert' in q:
-                n = int(group.alert.eq(1).sum())
-                return out(n, 0, n)
 
             if 'grade of 70 or above' in q or 'reaches or exceeds the b-grade boundary' in q:
                 n = int((group.grade >= 70).sum())
@@ -774,6 +781,38 @@ class SkillBridgeEngine:
                     "highest grade student",
                 ]
             )
+
+            attendance_threshold_match = re.search(
+                r"\b(?:below|under|less than)\s+(\d+(?:\.\d+)?)\s*%", q
+            )
+            count_intent = (
+                "how many" in q
+                or "number of students" in q
+                or bool(re.search(r"\bcount\b", q))
+            )
+            if (
+                count_intent
+                and attendance_threshold_match
+                and "attendance" in q
+            ):
+                threshold = float(attendance_threshold_match.group(1))
+                count = int((group.weighted_att < threshold).sum())
+                return out(count, threshold, count)
+
+            alert_count_match = re.search(
+                r"\b(red|yellow|orange|green)[\s-]+alerts?\b", q
+            )
+            if (
+                count_intent
+                and alert_count_match
+                and "most red-alert students" not in q
+            ):
+                alert_name = alert_count_match.group(1).lower()
+                alert_code = {
+                    label.lower(): code for code, label in ALERT_LABELS.items()
+                }[alert_name]
+                count = int(group.alert.eq(alert_code).sum())
+                return out(count, 0, count)
 
             # Student list queries: lowest weighted attendance
             if (
@@ -858,10 +897,6 @@ class SkillBridgeEngine:
                 if batch and course:
                     return out(len(group), 0, avg)
                 return out(avg, 0, avg)
-
-            if 'below 60%' in q and course:
-                n = int((group.weighted_att < 60).sum())
-                return out(n, 60, n)
 
             return out_scope()
 

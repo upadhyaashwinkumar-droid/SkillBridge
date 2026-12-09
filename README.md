@@ -122,13 +122,16 @@ pip install streamlit pandas numpy faiss-cpu google-genai openai python-dotenv
 
 ### 5. Configure API credentials
 
-Create a `.env` file in the project root:
+Configure the key as an environment variable or in Streamlit secrets. The environment
+variable takes precedence; when it is unset or blank, SkillBridge falls back to
+`.streamlit/secrets.toml`:
 
 ```env
 GOOGLE_API_KEY=your_google_api_key
 ```
 
-Keep your API key private. Never commit `.env` to GitHub.
+For Streamlit secrets, add `GOOGLE_API_KEY = "your_google_api_key"` to
+`.streamlit/secrets.toml`. Keep API keys private and never commit credentials.
 
 ### 6. Add the required data
 
@@ -141,6 +144,8 @@ streamlit run app/main.py
 ```
 
 The dashboard will open in your browser.
+
+Dataset ZIP uploads are limited to 100 MiB of total uncompressed content.
 
 ## Academic Analysis
 
