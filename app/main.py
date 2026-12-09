@@ -21,6 +21,22 @@ DATA_FILES = {
     "Attendance": "attendance.csv",
 }
 
+REQUIRED_COLUMNS = {
+    "Students": [
+        "student_id",
+        "student_name",
+        "batch",
+        "course_enrolled",
+        "enrollment_date",
+        "current_module",
+        "mentor_id",
+    ],
+    "Courses": ["course_id", "course_name", "total_modules", "passing_grade"],
+    "Mentors": ["mentor_id", "mentor_name", "department"],
+    "Assessments": ["student_id", "type", "scored", "max_score"],
+    "Attendance": ["student_id", "session_type", "status"],
+}
+
 
 st.set_page_config(
     page_title="SkillBridge academic intelligence",
@@ -36,7 +52,13 @@ def load_data() -> dict[str, pd.DataFrame]:
         path = DATA_DIR / filename
         if not path.exists():
             raise FileNotFoundError(f"Missing dataset: {filename}")
-        data[name] = pd.read_csv(path)
+        df = pd.read_csv(path)
+        missing_cols = [col for col in REQUIRED_COLUMNS[name] if col not in df.columns]
+        if missing_cols:
+            raise ValueError(
+                f"Missing required column(s) in {filename}: {', '.join(missing_cols)}"
+            )
+        data[name] = df
     return data
 
 
@@ -405,7 +427,40 @@ try:
 
                     st.subheader("Answer")
 
-                    if result.get("display_answer"):
+                    if result.get("records") is not None:
+                        records = result["records"]
+                        if records:
+                            st.success(
+                                result.get("display_answer")
+                                or f"Found {len(records)} matching student record(s)."
+                            )
+                            records_df = pd.DataFrame(records).rename(
+                                columns={
+                                    "student_id": "Student ID",
+                                    "student_name": "Student Name",
+                                    "weighted_attendance_pct": "Weighted Attendance %",
+                                    "batch": "Batch",
+                                    "course_name": "Course",
+                                    "alert": "Alert",
+                                }
+                            )
+                            st.dataframe(
+                                records_df,
+                                column_config={
+                                    "Weighted Attendance %": st.column_config.NumberColumn(
+                                        "Weighted Attendance %",
+                                        format="%.2f%%",
+                                    )
+                                },
+                                hide_index=True,
+                                alt="Student records matching the AI assistant query",
+                            )
+                        else:
+                            st.info(
+                                result.get("display_answer")
+                                or "No matching student records found."
+                            )
+                    elif result.get("display_answer"):
                         st.success(result["display_answer"])
                     elif result["answerable"] == 0:
                         if result.get("policy_answer_error"):

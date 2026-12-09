@@ -27,13 +27,58 @@ EMBED_MODEL = "gemini-embedding-001"
 GENERATION_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
 
+ALERT_LABELS = {
+    1: "Red",
+    2: "Yellow",
+    3: "Orange",
+    4: "Green",
+}
+
+REQUIRED_DATASET_COLUMNS = {
+    "students.csv": [
+        "student_id",
+        "student_name",
+        "batch",
+        "course_enrolled",
+        "enrollment_date",
+        "current_module",
+        "mentor_id",
+    ],
+    "courses.csv": ["course_id", "course_name", "total_modules", "passing_grade"],
+    "mentors.csv": ["mentor_id", "mentor_name", "department"],
+    "assessments.csv": [
+        "student_id",
+        "type",
+        "scored",
+        "max_score",
+        "due_date",
+        "submitted_date",
+    ],
+    "attendance.csv": ["student_id", "date", "session_type", "status"],
+}
+
+
 class SkillBridgeEngine:
+    @staticmethod
+    def _load_dataset_csv(filename: str) -> pd.DataFrame:
+        path = DATA_DIR / filename
+        if not path.exists():
+            raise FileNotFoundError(f"Missing required dataset file: {filename}")
+        df = pd.read_csv(path)
+        required_cols = REQUIRED_DATASET_COLUMNS.get(filename, [])
+        missing_cols = [col for col in required_cols if col not in df.columns]
+        if missing_cols:
+            raise ValueError(
+                f"Missing required column(s) in {filename}: {', '.join(missing_cols)}"
+            )
+        return df
+
     def __init__(self):
-        self.students_df = pd.read_csv(DATA_DIR / "students.csv")
-        self.courses_df = pd.read_csv(DATA_DIR / "courses.csv")
-        self.mentors_df = pd.read_csv(DATA_DIR / "mentors.csv")
-        self.assessments_df = pd.read_csv(DATA_DIR / "assessments.csv")
-        self.attendance_df = pd.read_csv(DATA_DIR / "attendance.csv")
+        self.students_df = self._load_dataset_csv("students.csv")
+        self.courses_df = self._load_dataset_csv("courses.csv")
+        self.mentors_df = self._load_dataset_csv("mentors.csv")
+        self.assessments_df = self._load_dataset_csv("assessments.csv")
+        self.attendance_df = self._load_dataset_csv("attendance.csv")
 
         self.policy_docs = {
             path.name: path.read_text(encoding="utf-8")
@@ -220,6 +265,8 @@ class SkillBridgeEngine:
 
         _att_features = att.groupby("student_id").apply(_attendance_features, include_groups=False)
         stu = stu.join(_att_features)
+        stu["weighted_att"] = stu["weighted_att"].fillna(0.0)
+        stu["simple_att"] = stu["simple_att"].fillna(0.0)
 
         # Submission delay is submitted_date minus due_date, in calendar days.
         assess["delay_days"] = (assess["submitted_date"] - assess["due_date"]).dt.days
@@ -543,6 +590,107 @@ class SkillBridgeEngine:
                 eligible = group[group.weighted_att >= 75]
                 return out(len(eligible), 75, eligible.grade.max() if len(eligible) else 0)
 
+            def pack_records(records, display_answer, rule_value=0):
+                return {
+                    "answerable": 1,
+                    "lookup_value": round(float(len(records)), 2),
+                    "rule_value": round(float(rule_value), 2),
+                    "final_answer": round(float(len(records)), 2),
+                    "records": records,
+                    "display_answer": display_answer,
+                }
+
+            def extract_limit(text, default=5):
+                patterns = [
+                    r"\b(?:top|bottom|first|lowest|show|list|display|find|get)\s+(?:the\s+)?(\d+)\b",
+                    r"\b(\d+)\s+students?\b",
+                ]
+                for pattern in patterns:
+                    match = re.search(pattern, text)
+                    if match:
+                        return max(1, int(match.group(1)))
+                return default
+
+            is_count_or_agg = any(
+                phrase in q
+                for phrase in [
+                    "how many",
+                    "percentage of students",
+                    "average",
+                    "mean ",
+                    "most red-alert",
+                    "grade of the student",
+                    "highest-grade student",
+                    "highest grade student",
+                ]
+            )
+
+            # Student list queries: lowest weighted attendance
+            if (
+                not is_count_or_agg
+                and not sid
+                and ("lowest weighted attendance" in q or "lowest attendance" in q)
+            ):
+                limit = extract_limit(q, default=5)
+                records = self.get_lowest_attendance_students(
+                    limit=limit, batch=batch, course=course
+                )
+                if records:
+                    summary_msg = (
+                        f"Showing the {len(records)} student(s) with the lowest "
+                        "weighted attendance."
+                    )
+                else:
+                    summary_msg = "No student attendance records matched your filters."
+                return pack_records(records, summary_msg, rule_value=limit)
+
+            # Student list queries: below X% weighted attendance
+            below_match = re.search(
+                r"\b(?:below|under|less than)\s+(\d+(?:\.\d+)?)\s*%", q
+            )
+            if (
+                not is_count_or_agg
+                and not sid
+                and below_match
+                and "attendance" in q
+            ):
+                threshold = float(below_match.group(1))
+                limit = extract_limit(q, default=None)
+                records = self.get_students_below_attendance(
+                    threshold=threshold, limit=limit, batch=batch, course=course
+                )
+                if records:
+                    summary_msg = (
+                        f"Found {len(records)} student(s) with weighted attendance "
+                        f"below {threshold:.1f}%."
+                    )
+                else:
+                    summary_msg = (
+                        f"No students found with weighted attendance below {threshold:.1f}%."
+                    )
+                return pack_records(records, summary_msg, rule_value=threshold)
+
+            # Student list queries: students by alert status (e.g., Red alerts)
+            alert_match = re.search(r"\b(red|yellow|orange|green)[\s-]+alerts?\b", q)
+            if (
+                not is_count_or_agg
+                and not sid
+                and alert_match
+                and "consecutive" not in q
+            ):
+                alert_name = alert_match.group(1).title()
+                limit = extract_limit(q, default=None)
+                records = self.get_students_by_alert(
+                    alert_name=alert_name, limit=limit, batch=batch, course=course
+                )
+                if records:
+                    summary_msg = (
+                        f"Found {len(records)} student(s) with {alert_name} alert status."
+                    )
+                else:
+                    summary_msg = f"No students found with {alert_name} alert status."
+                return pack_records(records, summary_msg)
+
             if 'lowest weighted attendance' in q:
                 low = group.loc[group.weighted_att.idxmin()]
                 return out(low.weighted_att, 0, low.grade)
@@ -651,6 +799,7 @@ class SkillBridgeEngine:
 
         print(f"Prepared {len(stu)} student profiles and {len(TOOL_FUNCTIONS)} deterministic tools.")
 
+        self.stu = stu
         self.student_count = len(stu)
         self.course_count = len(courses)
         self.solve_verified = solve_verified
@@ -658,15 +807,109 @@ class SkillBridgeEngine:
         self.get_course_metrics = tool_get_course_metrics
         self.get_policy = tool_get_policy
 
+    def _filter_students(self, batch=None, course=None):
+        df = self.stu
+        if df.empty:
+            return df
+        if batch:
+            df = df[df["batch"].eq(batch)]
+        if course:
+            df = df[df["course_name"].eq(course)]
+        return df
+
+    @staticmethod
+    def _format_student_records(df: pd.DataFrame) -> list[dict]:
+        if df.empty:
+            return []
+        records = []
+        for student_id, row in df.iterrows():
+            records.append(
+                {
+                    "student_id": str(student_id),
+                    "student_name": str(row["student_name"]),
+                    "weighted_attendance_pct": round(float(row["weighted_att"]), 2),
+                    "batch": str(row["batch"]),
+                    "course_name": str(row["course_name"]),
+                    "alert": ALERT_LABELS.get(int(row["alert"]), str(row["alert"])),
+                }
+            )
+        return records
+
+    def get_lowest_attendance_students(
+        self, limit: int | None = 5, batch: str | None = None, course: str | None = None
+    ) -> list[dict]:
+        if limit is not None and limit <= 0:
+            return []
+        df = self._filter_students(batch=batch, course=course)
+        if df.empty:
+            return []
+        sorted_df = (
+            df.reset_index()
+            .sort_values(["weighted_att", "student_id"], ascending=[True, True])
+            .set_index("student_id")
+        )
+        if limit is not None:
+            sorted_df = sorted_df.head(limit)
+        return self._format_student_records(sorted_df)
+
+    def get_students_below_attendance(
+        self,
+        threshold: float = 60.0,
+        limit: int | None = None,
+        batch: str | None = None,
+        course: str | None = None,
+    ) -> list[dict]:
+        if limit is not None and limit <= 0:
+            return []
+        df = self._filter_students(batch=batch, course=course)
+        if df.empty:
+            return []
+        filtered = df[df["weighted_att"] < threshold]
+        if filtered.empty:
+            return []
+        sorted_df = (
+            filtered.reset_index()
+            .sort_values(["weighted_att", "student_id"], ascending=[True, True])
+            .set_index("student_id")
+        )
+        if limit is not None:
+            sorted_df = sorted_df.head(limit)
+        return self._format_student_records(sorted_df)
+
+    def get_students_by_alert(
+        self,
+        alert_name: str = "Red",
+        limit: int | None = None,
+        batch: str | None = None,
+        course: str | None = None,
+    ) -> list[dict]:
+        if limit is not None and limit <= 0:
+            return []
+        label_to_code = {label.lower(): code for code, label in ALERT_LABELS.items()}
+        alert_code = label_to_code.get(alert_name.strip().lower())
+        if alert_code is None:
+            return []
+        df = self._filter_students(batch=batch, course=course)
+        if df.empty:
+            return []
+        filtered = df[df["alert"].eq(alert_code)]
+        if filtered.empty:
+            return []
+        sorted_df = filtered.sort_index(ascending=True)
+        if limit is not None:
+            sorted_df = sorted_df.head(limit)
+        return self._format_student_records(sorted_df)
+
     def answer(self, query):
         """Return unchanged benchmark fields plus policy evidence and a display answer."""
         result = self.solve_verified(query)
         response = {
-            **result,
             "policy_evidence": [],
             "policy_search_available": self.faiss_index is not None,
             "display_answer": None,
             "policy_answer_error": None,
+            "records": None,
+            **result,
         }
 
         if result["answerable"]:
