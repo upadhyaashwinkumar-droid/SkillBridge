@@ -69,6 +69,33 @@ REQUIRED_DATASET_COLUMNS = {
     "attendance.csv": ["student_id", "date", "session_type", "status"],
 }
 
+UNSUPPORTED_QUERY_TERMS = (
+    "feedback",
+    "12th standard",
+    "emergency contact",
+    "internship offer",
+    "parent's occupation",
+    "peer review",
+    "cgpa",
+    "hostel room",
+    "job application",
+    "linkedin",
+    "log in",
+    "mental health",
+    "siblings",
+    "laptop",
+    "body mass index",
+    "campus event",
+    "discipline record",
+    "clubs",
+    "prizes",
+    "screen time",
+    "library",
+    "sleep schedule",
+    "typing speed",
+    "friends",
+)
+
 
 class SkillBridgeEngine:
     @staticmethod
@@ -396,15 +423,7 @@ class SkillBridgeEngine:
                 }
 
             # Explicitly out-of-scope attributes not present in any supplied source
-            unsupported = [
-                'feedback', '12th standard', 'emergency contact', 'internship offer',
-                "parent's occupation", 'peer review', 'cgpa', 'hostel room',
-                'job application', 'linkedin', 'log in', 'mental health', 'siblings',
-                'laptop', 'body mass index', 'campus event', 'discipline record',
-                'clubs', 'prizes', 'screen time', 'library', 'sleep schedule',
-                'typing speed', 'friends'
-            ]
-            if any(term in q for term in unsupported):
+            if any(term in q for term in UNSUPPORTED_QUERY_TERMS):
                 return out_scope()
 
             # Cross-table department query must precede generic mentor queries.
@@ -433,6 +452,34 @@ class SkillBridgeEngine:
                 group = stu[stu.mentor_id.eq(mid)]
                 return out(group.grade.mean() if len(group) else 0, 0,
                            group.grade.mean() if len(group) else 0)
+
+            if any(term in q for term in ("compare", "comparison", "versus", " vs ")):
+                comparison_ids = []
+                query_lower = query.lower()
+                for match in _sid_regex.finditer(query):
+                    prefix = match.group(1).upper()
+                    digits = match.group(2)
+                    exact = f"{prefix}{digits}"
+                    padded = f"{prefix}{digits.zfill(_default_id_width)}"
+                    student_id = exact if exact in stu.index else padded
+                    if student_id in stu.index and student_id not in comparison_ids:
+                        comparison_ids.append(student_id)
+
+                for student_id, row in stu.iterrows():
+                    if (
+                        row["student_name"].lower() in query_lower
+                        and student_id not in comparison_ids
+                    ):
+                        comparison_ids.append(student_id)
+
+                if len(comparison_ids) > 1:
+                    records = self._format_student_records(stu.loc[comparison_ids])
+                    count = len(records)
+                    return {
+                        **pack(1, count, 0, count),
+                        "records": records,
+                        "display_answer": f"Comparing {count} student records.",
+                    }
 
             # Individual student queries
             if sid and sid in stu.index:
@@ -584,6 +631,7 @@ class SkillBridgeEngine:
                     "course_name": str(s.course_name),
                     "current_module": int(s.current_module),
                     "mentor_id": str(s.mentor_id),
+                    "mentor_name": mentor_name,
                     "weighted_attendance_pct": round(float(s.weighted_att), 2),
                     "grade": round(float(s.grade), 2),
                     "alert": alert_label,
@@ -740,8 +788,15 @@ class SkillBridgeEngine:
                 return out(n, 70, n)
 
             if 'highest-grade student' in q or 'highest grade student' in q:
+                if group.empty:
+                    return structured_records([], "No students matched the requested course or filters.")
                 top = group.loc[group.grade.idxmax()]
-                return out(top.grade, 0, top.weighted_att)
+                result = out(top.grade, 0, top.weighted_att)
+                result["records"] = self._format_student_records(
+                    group.loc[[top.name]]
+                )
+                result["display_answer"] = "Showing the highest-grade student."
+                return result
 
             if 'highest grade' in q and '75%' in q:
                 eligible = group[group.weighted_att >= 75]
@@ -833,6 +888,39 @@ class SkillBridgeEngine:
                     summary_msg = "No student attendance records matched your filters."
                 return pack_records(records, summary_msg, rule_value=limit)
 
+            ranking_intent = re.search(
+                r"\b(?:rank(?:ed|ing)?|top|bottom|highest|lowest|best|worst)\b",
+                q,
+            )
+            ranking_metric = (
+                "grade"
+                if any(term in q for term in ("grade", "grades", "score"))
+                else "attendance"
+                if "attendance" in q
+                else None
+            )
+            if (
+                not is_count_or_agg
+                and not sid
+                and ranking_intent
+                and ranking_metric
+            ):
+                limit = extract_limit(q)
+                records = self.get_ranked_students(
+                    metric=ranking_metric,
+                    ascending=any(
+                        term in q for term in ("bottom", "lowest", "worst")
+                    ),
+                    limit=limit,
+                    batch=batch,
+                    course=course,
+                )
+                return pack_records(
+                    records,
+                    f"Showing {len(records)} student(s) ranked by {ranking_metric}.",
+                    rule_value=limit,
+                )
+
             # Student list queries: below X% weighted attendance
             below_match = re.search(
                 r"\b(?:below|under|less than)\s+(\d+(?:\.\d+)?)\s*%", q
@@ -880,7 +968,31 @@ class SkillBridgeEngine:
                     summary_msg = f"No students found with {alert_name} alert status."
                 return pack_records(records, summary_msg)
 
+            student_list_intent = re.search(
+                r"\b(?:list|show|display|find|get)\b", q
+            )
+            if (
+                not is_count_or_agg
+                and not sid
+                and "student" in q
+                and student_list_intent
+                and (batch or course or "all students" in q)
+            ):
+                sorted_group = group.sort_index()
+                limit = extract_limit(q, default=None)
+                if limit is not None:
+                    sorted_group = sorted_group.head(limit)
+                records = self._format_student_records(sorted_group)
+                return pack_records(
+                    records,
+                    f"Found {len(records)} matching student record(s)."
+                    if records
+                    else "No student records matched your filters.",
+                )
+
             if 'lowest weighted attendance' in q:
+                if group.empty:
+                    return structured_records([], "No students matched the requested course or filters.")
                 low = group.loc[group.weighted_att.idxmin()]
                 return out(low.weighted_att, 0, low.grade)
 
@@ -1002,19 +1114,23 @@ class SkillBridgeEngine:
             df = df[df["course_name"].eq(course)]
         return df
 
-    @staticmethod
-    def _format_student_records(df: pd.DataFrame) -> list[dict]:
+    def _format_student_records(self, df: pd.DataFrame) -> list[dict]:
         if df.empty:
             return []
+        mentor_names = self.mentors_df.set_index("mentor_id")["mentor_name"]
         records = []
         for student_id, row in df.iterrows():
             records.append(
                 {
                     "student_id": str(student_id),
                     "student_name": str(row["student_name"]),
-                    "weighted_attendance_pct": round(float(row["weighted_att"]), 2),
                     "batch": str(row["batch"]),
                     "course_name": str(row["course_name"]),
+                    "current_module": int(row["current_module"]),
+                    "mentor_id": str(row["mentor_id"]),
+                    "mentor_name": str(mentor_names.get(row["mentor_id"], "Unknown")),
+                    "grade": round(float(row["grade"]), 2),
+                    "weighted_attendance_pct": round(float(row["weighted_att"]), 2),
                     "alert": ALERT_LABELS.get(int(row["alert"]), str(row["alert"])),
                 }
             )
@@ -1031,6 +1147,39 @@ class SkillBridgeEngine:
         sorted_df = (
             df.reset_index()
             .sort_values(["weighted_att", "student_id"], ascending=[True, True])
+            .set_index("student_id")
+        )
+        if limit is not None:
+            sorted_df = sorted_df.head(limit)
+        return self._format_student_records(sorted_df)
+
+    def get_ranked_students(
+        self,
+        metric: str = "grade",
+        ascending: bool = False,
+        limit: int | None = 5,
+        batch: str | None = None,
+        course: str | None = None,
+    ) -> list[dict]:
+        if limit is not None and limit <= 0:
+            return []
+        metric_columns = {
+            "grade": "grade",
+            "attendance": "weighted_att",
+        }
+        metric_column = metric_columns.get(metric)
+        if metric_column is None:
+            raise ValueError(f"Unsupported student ranking metric: {metric}")
+
+        df = self._filter_students(batch=batch, course=course)
+        if df.empty:
+            return []
+        sorted_df = (
+            df.reset_index()
+            .sort_values(
+                [metric_column, "student_id"],
+                ascending=[ascending, True],
+            )
             .set_index("student_id")
         )
         if limit is not None:
@@ -1085,9 +1234,434 @@ class SkillBridgeEngine:
             sorted_df = sorted_df.head(limit)
         return self._format_student_records(sorted_df)
 
+    def _query_student_ids(self, query: str) -> tuple[list[str], bool]:
+        student_ids = self.students_df["student_id"].astype(str).tolist()
+        id_parts = {
+            student_id: re.fullmatch(r"([A-Za-z]+)(\d+)", student_id)
+            for student_id in student_ids
+        }
+        prefixes = sorted(
+            {
+                match.group(1).upper()
+                for match in id_parts.values()
+                if match is not None
+            },
+            key=len,
+            reverse=True,
+        )
+        if not prefixes:
+            return [], False
+
+        prefix_pattern = "|".join(re.escape(prefix) for prefix in prefixes)
+        id_pattern = re.compile(rf"\b({prefix_pattern})(\d+)\b", re.I)
+        ids_by_numeric_value = {
+            (match.group(1).upper(), int(match.group(2))): student_id
+            for student_id, match in id_parts.items()
+            if match is not None
+        }
+        matches = []
+        found_id_token = False
+        for token in id_pattern.finditer(query):
+            found_id_token = True
+            prefix = token.group(1).upper()
+            numeric_id = int(token.group(2))
+            student_id = ids_by_numeric_value.get((prefix, numeric_id))
+            if student_id is not None and student_id not in matches:
+                matches.append(student_id)
+
+        query_lower = query.lower()
+        for _, row in self.students_df.iterrows():
+            student_id = str(row["student_id"])
+            name = str(row["student_name"]).lower()
+            if name and name in query_lower and student_id not in matches:
+                matches.append(student_id)
+        return matches, found_id_token
+
+    @staticmethod
+    def _filter_numeric_query(
+        frame: pd.DataFrame,
+        query: str,
+        column: str,
+        field_pattern: str,
+    ) -> pd.DataFrame:
+        operators = (
+            r"<=|>=|<|>|below|under|less\s+than|at\s+most|no\s+more\s+than|"
+            r"above|over|more\s+than|at\s+least|no\s+less\s+than"
+        )
+        match = re.search(
+            rf"\b(?:{field_pattern})\b\s*(?:is\s+|of\s+)?"
+            rf"({operators})\s*(\d+(?:\.\d+)?)\s*%?",
+            query,
+        )
+        if match is None:
+            match = re.search(
+                rf"\b({operators})\s*(\d+(?:\.\d+)?)\s*%?\s*"
+                rf"(?:{field_pattern})\b",
+                query,
+            )
+            if match is None:
+                return frame
+            operator, raw_value = match.groups()
+        else:
+            operator, raw_value = match.groups()
+
+        value = float(raw_value)
+        operator = operator.lower().replace(" ", "")
+        if operator in {"<", "below", "under", "lessthan"}:
+            return frame[frame[column] < value]
+        if operator in {"<=", "atmost", "nomorethan"}:
+            return frame[frame[column] <= value]
+        if operator in {">", "above", "over", "morethan"}:
+            return frame[frame[column] > value]
+        return frame[frame[column] >= value]
+
+    def _structured_query_records(
+        self, query: str
+    ) -> tuple[str, list[dict]] | None:
+        query_lower = query.lower()
+        if "policy" in query_lower or any(
+            term in query_lower for term in UNSUPPORTED_QUERY_TERMS
+        ):
+            return None
+
+        student_ids, has_student_id_token = self._query_student_ids(query)
+        student_name_match = any(
+            str(name).lower() in query_lower
+            for name in self.students_df["student_name"].dropna()
+        )
+        student_context = bool(
+            student_ids
+            or has_student_id_token
+            or student_name_match
+            or re.search(r"\bstudents?\b", query_lower)
+        )
+        student_filter_requested = bool(
+            student_ids
+            or has_student_id_token
+            or student_name_match
+            or re.search(r"\b(?:for|of)\s+(?:the\s+)?student\b", query_lower)
+        )
+        explicit_assessment_query = bool(
+            re.search(r"\bassessment(?:s)?\b", query_lower)
+            or re.search(
+                r"\b(?:quiz|assignment|project|exam)\s+(?:scores?|results?|records?)\b",
+                query_lower,
+            )
+        )
+        explicit_attendance_records = bool(
+            re.search(r"\battendance\s+(?:records?|entries|sessions?)\b", query_lower)
+            or re.search(
+                r"\b(?:show|list|display|get|find)\s+(?:me\s+)?attendance\b",
+                query_lower,
+            )
+        )
+
+        if explicit_assessment_query:
+            category = "assessments"
+        elif explicit_attendance_records:
+            category = "attendance"
+        elif student_context:
+            category = "students"
+        elif any(
+            str(batch).lower() in query_lower
+            for batch in self.students_df["batch"].dropna().unique()
+        ):
+            category = "students"
+        elif "course" in query_lower or re.search(r"\bCRS\d+\b", query, re.I):
+            category = "courses"
+        elif "mentor" in query_lower or re.search(r"\bMNT\d+\b", query, re.I):
+            category = "mentors"
+        elif re.search(
+            r"\b(?:weighted\s+)?attendance\b", query_lower
+        ) and any(
+            term in query_lower
+            for term in ("average", "mean", "highest", "lowest", "below", "above", "rank")
+        ):
+            category = "students"
+        elif re.search(r"\b(?:grade|grades|score|marks)\b", query_lower) and any(
+            term in query_lower
+            for term in ("average", "mean", "highest", "lowest", "below", "above", "rank")
+        ):
+            category = "students"
+        else:
+            return None
+
+        def mentioned_values(values: pd.Series) -> list[str]:
+            return [
+                str(value)
+                for value in values.dropna().unique()
+                if str(value).strip().lower() in query_lower
+            ]
+
+        batch_values = mentioned_values(self.students_df["batch"])
+        course_names = mentioned_values(self.courses_df["course_name"])
+        course_ids = mentioned_values(self.courses_df["course_id"])
+        matching_course_ids = set(course_ids)
+        matching_course_ids.update(
+            self.courses_df.loc[
+                self.courses_df["course_name"].isin(course_names), "course_id"
+            ].astype(str)
+        )
+        mentor_ids = mentioned_values(self.mentors_df["mentor_id"])
+        mentor_names = mentioned_values(self.mentors_df["mentor_name"])
+        matching_mentor_ids = set(mentor_ids)
+        matching_mentor_ids.update(
+            self.mentors_df.loc[
+                self.mentors_df["mentor_name"].isin(mentor_names), "mentor_id"
+            ].astype(str)
+        )
+        if has_student_id_token and not student_ids:
+            return category, []
+
+        if category == "students":
+            frame = self.stu.copy()
+            if student_ids:
+                frame = frame.loc[frame.index.isin(student_ids)]
+            elif student_name_match:
+                frame = frame.loc[
+                    frame["student_name"].astype(str).str.lower().isin(
+                        {
+                            str(name).lower()
+                            for name in self.students_df.loc[
+                                self.students_df["student_id"].isin(
+                                    self._query_student_ids(query)[0]
+                                ),
+                                "student_name",
+                            ]
+                        }
+                    )
+                ]
+            if batch_values:
+                frame = frame[frame["batch"].isin(batch_values)]
+            if matching_course_ids:
+                frame = frame[frame["course_enrolled"].isin(matching_course_ids)]
+            if matching_mentor_ids:
+                frame = frame[frame["mentor_id"].isin(matching_mentor_ids)]
+
+            alert_match = next(
+                (
+                    label
+                    for label in ALERT_LABELS.values()
+                    if label.lower() in query_lower
+                ),
+                None,
+            )
+            if alert_match and "alert" in query_lower:
+                alert_code = next(
+                    code for code, label in ALERT_LABELS.items() if label == alert_match
+                )
+                frame = frame[frame["alert"].eq(alert_code)]
+
+            if any(term in query_lower for term in ("grade", "score", "marks")):
+                frame = self._filter_numeric_query(
+                    frame,
+                    query_lower,
+                    "grade",
+                    r"(?:overall\s+)?grades?|scores?|marks?",
+                )
+            if "attendance" in query_lower:
+                frame = self._filter_numeric_query(
+                    frame,
+                    query_lower,
+                    "weighted_att",
+                    r"(?:weighted\s+)?attendance(?:\s+(?:percentage|rate))?",
+                )
+
+            ranking = re.search(
+                r"\b(?:top|bottom|rank(?:ed|ing)?|highest|lowest|best|worst)\b",
+                query_lower,
+            )
+            if ranking:
+                metric = (
+                    "grade"
+                    if any(term in query_lower for term in ("grade", "score", "marks"))
+                    else "weighted_att"
+                    if "attendance" in query_lower
+                    else None
+                )
+                if metric:
+                    ascending = any(
+                        term in query_lower for term in ("bottom", "lowest", "worst")
+                    )
+                    frame = frame.reset_index().sort_values(
+                        [metric, "student_id"],
+                        ascending=[ascending, True],
+                    ).set_index("student_id")
+                    limit_match = re.search(
+                        r"\b(?:(?:top|bottom|lowest|highest|best|worst)\s+(\d+)|"
+                        r"(\d+)\s+students?)\b",
+                        query_lower,
+                    )
+                    if limit_match:
+                        limit = next(
+                            int(value)
+                            for value in limit_match.groups()
+                            if value is not None
+                        )
+                        frame = frame.head(limit)
+                    elif self._query_requests_scalar(query):
+                        frame = frame.head(1)
+                    else:
+                        frame = frame.head(5)
+            else:
+                frame = frame.sort_index()
+                limit_match = re.search(
+                    r"\b(?:show|list|display|find|get)\s+(?:the\s+)?(\d+)\s+students?\b",
+                    query_lower,
+                )
+                if limit_match:
+                    frame = frame.head(int(limit_match.group(1)))
+            return category, self._format_student_records(frame)
+
+        if category == "courses":
+            frame = self.courses_df.copy()
+            course_filters = set(course_names) | matching_course_ids
+            course_id_token = re.search(r"\bCRS\d+\b", query, re.I)
+            all_courses_request = bool(
+                re.search(r"\b(?:list|show|display|get)\s+(?:me\s+)?(?:all\s+)?courses\b", query_lower)
+                or "what courses are available" in query_lower
+                or re.search(r"\b(?:how many|count|number of)\b", query_lower)
+            )
+            if course_id_token and not course_filters:
+                return category, []
+            if not course_filters and not all_courses_request:
+                return category, []
+            if course_filters:
+                frame = frame[
+                    frame["course_name"].isin(course_filters)
+                    | frame["course_id"].isin(course_filters)
+                ]
+            return category, frame.to_dict(orient="records")
+
+        if category == "mentors":
+            frame = self.mentors_df.copy()
+            mentor_id_token = re.search(r"\bMNT\d+\b", query, re.I)
+            all_mentors_request = bool(
+                re.search(r"\b(?:list|show|display|get)\s+(?:me\s+)?(?:all\s+)?mentors\b", query_lower)
+                or "who are the mentors" in query_lower
+                or re.search(r"\b(?:how many|count|number of)\b", query_lower)
+            )
+            if matching_mentor_ids:
+                frame = frame[frame["mentor_id"].isin(matching_mentor_ids)]
+            elif mentor_names:
+                frame = frame[frame["mentor_name"].isin(mentor_names)]
+            else:
+                departments = mentioned_values(frame["department"])
+                if departments:
+                    frame = frame[frame["department"].isin(departments)]
+                elif mentor_id_token or not all_mentors_request:
+                    return category, []
+            return category, frame.to_dict(orient="records")
+
+        if category == "assessments":
+            frame = self.assessments_df.copy()
+            if student_ids:
+                frame = frame[frame["student_id"].isin(student_ids)]
+            elif student_filter_requested:
+                return category, []
+            if matching_course_ids and "course_id" in frame.columns:
+                frame = frame[frame["course_id"].isin(matching_course_ids)]
+            types = mentioned_values(frame["type"])
+            if types:
+                frame = frame[frame["type"].isin(types)]
+            assessment_id_column = "assessment_id"
+            if assessment_id_column in frame.columns:
+                ids = mentioned_values(frame[assessment_id_column])
+                if ids:
+                    frame = frame[frame[assessment_id_column].isin(ids)]
+            module_match = re.search(r"\bmodule\s+(\d+)\b", query_lower)
+            if module_match and "module" in frame.columns:
+                frame = frame[frame["module"].eq(int(module_match.group(1)))]
+            for date_value in re.findall(r"\b\d{4}-\d{2}-\d{2}\b", query):
+                date_columns = [
+                    column
+                    for column in ("due_date", "submitted_date")
+                    if column in frame.columns
+                ]
+                if date_columns:
+                    frame = frame[
+                        frame[date_columns]
+                        .astype(str)
+                        .eq(date_value)
+                        .any(axis=1)
+                    ]
+            return category, frame.to_dict(orient="records")
+
+        frame = self.attendance_df.copy()
+        if student_ids:
+            frame = frame[frame["student_id"].isin(student_ids)]
+        elif student_filter_requested:
+            return category, []
+        statuses = [
+            status for status in ("present", "absent", "late")
+            if re.search(rf"\b{status}\b", query_lower)
+        ]
+        if statuses:
+            frame = frame[frame["status"].str.lower().isin(statuses)]
+        session_types = mentioned_values(frame["session_type"])
+        if session_types:
+            frame = frame[frame["session_type"].isin(session_types)]
+        for date_value in re.findall(r"\b\d{4}-\d{2}-\d{2}\b", query):
+            frame = frame[frame["date"].astype(str).eq(date_value)]
+        sort_direction = "descending" in query_lower or "latest" in query_lower or "newest" in query_lower
+        if sort_direction:
+            frame = frame.sort_values("date", ascending=False)
+        return category, frame.to_dict(orient="records")
+
+    @staticmethod
+    def _query_requests_scalar(query: str) -> bool:
+        query_lower = query.lower()
+        if re.search(
+            r"\b(?:how many|count|number of|average|mean|total|sum|maximum|minimum|max|min|percentage of)\b",
+            query_lower,
+        ):
+            return True
+        if any(term in query_lower for term in ("highest", "lowest", "maximum", "minimum")):
+            return not re.search(
+                r"\b(?:list|show|display|find|get|top|bottom|rank(?:ed|ing)?|which students|students with)\b",
+                query_lower,
+            )
+        return False
+
     def answer(self, query):
         """Return unchanged benchmark fields plus policy evidence and a display answer."""
         result = self.solve_verified(query)
+        structured_records = self._structured_query_records(query)
+        if structured_records is not None:
+            category, records = structured_records
+            if result["answerable"]:
+                structured_result = dict(result)
+            else:
+                record_count = len(records)
+                structured_result = {
+                    "answerable": 1,
+                    "lookup_value": float(record_count),
+                    "rule_value": 0.0,
+                    "final_answer": float(record_count),
+                }
+
+            if not structured_result.get("display_answer"):
+                structured_result["display_answer"] = (
+                    f"Found {len(records)} matching {category} record(s)."
+                    if records
+                    else f"No matching {category} records found."
+                )
+            response = {
+                **structured_result,
+                "policy_evidence": [],
+                "policy_search_available": self.faiss_index is not None,
+                "policy_answer_error": None,
+                "records": records,
+                "record_category": category,
+            }
+            if result["answerable"] and (
+                "records" not in result or self._query_requests_scalar(query)
+            ):
+                response["scalar_answer"] = result["final_answer"]
+            elif re.search(r"\b(?:how many|count|number of)\b", query.lower()):
+                response["scalar_answer"] = len(records)
+            return response
+
         response = {
             "policy_evidence": [],
             "policy_search_available": self.faiss_index is not None,

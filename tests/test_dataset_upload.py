@@ -360,9 +360,132 @@ class TestDatasetManagerUI(unittest.TestCase):
                 at.button(key="ai_submit").click().run(timeout=30)
                 self.assertFalse(at.exception)
                 result_df = next(
-                    df.value for df in at.dataframe if "Weighted Attendance %" in df.value.columns
+                    df.value
+                    for df in at.dataframe
+                    if "Weighted Attendance (%)" in df.value.columns
                 )
                 self.assertEqual(list(result_df["Student ID"]), ["STU0002", "STU0001"])
+                self.assertEqual(
+                    list(result_df.columns),
+                    ["Student ID", "Student Name", "Weighted Attendance (%)"],
+                )
+
+                at.text_area(key="ai_question").set_value(
+                    "What is STU0001's alert status?"
+                )
+                at.button(key="ai_submit").click().run(timeout=30)
+                self.assertFalse(at.exception)
+                result_df = next(
+                    df.value
+                    for df in at.dataframe
+                    if "Student Name" in df.value.columns
+                )
+                self.assertEqual(
+                    list(result_df.columns),
+                    ["Student ID", "Student Name", "Alert Status"],
+                )
+                self.assertEqual(result_df.iloc[0]["Student ID"], "STU0001")
+
+                at.text_area(key="ai_question").set_value(
+                    "Show details about STU0001"
+                )
+                at.button(key="ai_submit").click().run(timeout=30)
+                self.assertFalse(at.exception)
+                result_df = next(
+                    df.value
+                    for df in at.dataframe
+                    if "Student Name" in df.value.columns
+                )
+                self.assertEqual(
+                    list(result_df.columns),
+                    [
+                        "Student ID",
+                        "Student Name",
+                        "Batch",
+                        "Course",
+                        "Current Module",
+                        "Mentor",
+                        "Grade",
+                        "Weighted Attendance (%)",
+                        "Alert Status",
+                    ],
+                )
+                self.assertEqual(result_df.iloc[0]["Student ID"], "STU0001")
+
+                category_queries = [
+                    ("Show details for course CRS001", "Course ID"),
+                    ("List all mentors", "Mentor Name"),
+                    ("Show assessment records for STU0001", "Assessment ID"),
+                    ("Show attendance records for STU0001", "Session Type"),
+                ]
+                for query, identifying_column in category_queries:
+                    with self.subTest(query=query):
+                        at.text_area(key="ai_question").set_value(query)
+                        at.button(key="ai_submit").click().run(timeout=30)
+                        self.assertFalse(at.exception)
+                        result_df = next(
+                            df.value
+                            for df in at.dataframe
+                            if identifying_column in df.value.columns
+                        )
+                        self.assertTrue(len(result_df) > 0)
+
+                at.text_area(key="ai_question").set_value(
+                    "How many assessments has student STU0001 completed?"
+                )
+                at.button(key="ai_submit").click().run(timeout=30)
+                self.assertFalse(at.exception)
+                self.assertTrue(
+                    any(
+                        success.value == "Answer: 4.0"
+                        for success in at.success
+                    )
+                )
+                assessment_table = next(
+                    df.value
+                    for df in at.dataframe
+                    if "Assessment ID" in df.value.columns
+                )
+                self.assertEqual(len(assessment_table), 4)
+
+                at.text_area(key="ai_question").set_value(
+                    "Show details about STU9999"
+                )
+                at.button(key="ai_submit").click().run(timeout=30)
+                self.assertFalse(at.exception)
+                self.assertTrue(
+                    any("not found" in info.value.lower() for info in at.info)
+                )
+
+                dataframe_count = len(at.dataframe)
+                with patch.object(
+                    SkillBridgeEngine,
+                    "answer",
+                    return_value={
+                        "records": None,
+                        "display_answer": "Attendance policies require regular participation.",
+                        "answerable": 0,
+                        "lookup_value": -1.0,
+                        "rule_value": -1.0,
+                        "final_answer": -1.0,
+                        "policy_search_available": False,
+                        "policy_answer_error": None,
+                        "policy_evidence": [],
+                    },
+                ):
+                    at.text_area(key="ai_question").set_value(
+                        "What does the attendance policy say?"
+                    )
+                    at.button(key="ai_submit").click().run(timeout=30)
+                self.assertFalse(at.exception)
+                self.assertEqual(len(at.dataframe), dataframe_count)
+                self.assertTrue(
+                    any(
+                        success.value
+                        == "Attendance policies require regular participation."
+                        for success in at.success
+                    )
+                )
 
 
 if __name__ == "__main__":

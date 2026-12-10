@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import sys
 
 import pandas as pd
@@ -48,12 +49,175 @@ REQUIRED_COLUMNS = {
     "Attendance": ["student_id", "session_type", "status"],
 }
 
+STUDENT_RECORD_COLUMNS = {
+    "student_id": "Student ID",
+    "student_name": "Student Name",
+    "batch": "Batch",
+    "course_name": "Course",
+    "current_module": "Current Module",
+    "mentor_name": "Mentor",
+    "mentor_id": "Mentor ID",
+    "grade": "Grade",
+    "weighted_attendance_pct": "Weighted Attendance (%)",
+    "alert": "Alert Status",
+}
+
+RECORD_COLUMN_LABELS = {
+    **STUDENT_RECORD_COLUMNS,
+    "course_id": "Course ID",
+    "course_name": "Course Name",
+    "total_modules": "Total Modules",
+    "total_sessions": "Total Sessions",
+    "passing_grade": "Passing Grade",
+    "mentor_name": "Mentor Name",
+    "department": "Department",
+    "assessment_id": "Assessment ID",
+    "type": "Assessment Type",
+    "module": "Module",
+    "max_score": "Max Score",
+    "scored": "Score",
+    "due_date": "Due Date",
+    "submitted_date": "Submitted Date",
+    "date": "Date",
+    "session_type": "Session Type",
+    "status": "Status",
+}
+
 
 st.set_page_config(
     page_title="SkillBridge academic intelligence",
     page_icon=":material/dashboard:",
     layout="wide",
 )
+
+
+def format_student_records(records: list[dict], query: str) -> pd.DataFrame:
+    """Select and label fields relevant to a deterministic student-record query."""
+    records_df = pd.DataFrame.from_records(records)
+    available_columns = [
+        column for column in STUDENT_RECORD_COLUMNS if column in records_df.columns
+    ]
+    if "mentor_name" in available_columns and "mentor_id" in available_columns:
+        available_columns.remove("mentor_id")
+    query_lower = query.lower()
+
+    if "details" in query_lower or "detail" in query_lower:
+        selected_columns = available_columns
+    else:
+        selected_columns = ["student_id", "student_name"]
+        relevant_fields = (
+            ("batch", ("batch",)),
+            ("course_name", ("course", "enrolled")),
+            ("current_module", ("module",)),
+            ("mentor_name", ("mentor",)),
+            ("mentor_id", ("mentor",)),
+            ("grade", ("grade", "grades", "score", "marks")),
+            (
+                "weighted_attendance_pct",
+                ("attendance",),
+            ),
+            ("alert", ("alert",)),
+        )
+        for field, query_terms in relevant_fields:
+            if any(term in query_lower for term in query_terms):
+                selected_columns.append(field)
+
+        for field in ("batch", "course_name"):
+            if field in available_columns and any(
+                str(value).lower() in query_lower
+                for value in records_df[field].dropna().unique()
+                if str(value).strip()
+            ):
+                selected_columns.append(field)
+        if (
+            "course_name" in available_columns
+            and re.search(r"\bCRS\d+\b", query, re.I)
+        ):
+            selected_columns.append("course_name")
+
+        selected_columns = [
+            field
+            for field in dict.fromkeys(selected_columns)
+            if field in available_columns
+            and not (
+                field == "mentor_id"
+                and "mentor_name" in selected_columns
+                and "mentor_name" in available_columns
+            )
+        ]
+        if len(selected_columns) == 2:
+            selected_columns = available_columns
+
+    display = records_df[selected_columns].rename(columns=STUDENT_RECORD_COLUMNS)
+    return display
+
+
+def format_structured_records(
+    records: list[dict], category: str, query: str
+) -> pd.DataFrame:
+    if category == "students":
+        return format_student_records(records, query)
+
+    records_df = pd.DataFrame.from_records(records)
+    category_columns = {
+        "courses": [
+            "course_id",
+            "course_name",
+            "total_modules",
+            "total_sessions",
+            "passing_grade",
+        ],
+        "mentors": ["mentor_id", "mentor_name", "department"],
+        "assessments": [
+            "assessment_id",
+            "student_id",
+            "course_id",
+            "module",
+            "type",
+            "scored",
+            "max_score",
+            "due_date",
+            "submitted_date",
+        ],
+        "attendance": ["student_id", "date", "session_type", "status"],
+    }
+    columns = [
+        column
+        for column in category_columns.get(category, records_df.columns)
+        if column in records_df.columns
+    ]
+    query_lower = query.lower()
+
+    if category == "courses" and "passing grade" in query_lower:
+        columns = ["course_id", "course_name", "passing_grade"]
+    elif category == "courses" and "module" in query_lower:
+        columns = [
+            column
+            for column in ("course_id", "course_name", "total_modules", "total_sessions")
+            if column in records_df.columns
+        ]
+    elif category == "assessments" and any(
+        term in query_lower for term in ("score", "scored", "marks", "grade")
+    ):
+        columns = [
+            column
+            for column in (
+                "assessment_id",
+                "student_id",
+                "type",
+                "scored",
+                "max_score",
+            )
+            if column in records_df.columns
+        ]
+    elif category == "assessments" and "module" in query_lower:
+        columns = [
+            column
+            for column in ("assessment_id", "student_id", "course_id", "module", "type")
+            if column in records_df.columns
+        ]
+
+    return records_df[columns].rename(columns=RECORD_COLUMN_LABELS)
 
 
 @st.cache_data(ttl="1h")
@@ -395,38 +559,56 @@ try:
 
                     if result.get("records") is not None:
                         records = result["records"]
+                        scalar_answer = result.get("scalar_answer")
+                        if scalar_answer is not None:
+                            st.success(f"Answer: {scalar_answer}")
+
                         if records:
-                            st.success(
-                                result.get("display_answer")
-                                or f"Found {len(records)} matching student record(s)."
-                            )
-                            records_df = pd.DataFrame(records).rename(
-                                columns={
-                                    "student_id": "Student ID",
-                                    "student_name": "Student Name",
-                                    "weighted_attendance_pct": "Weighted Attendance %",
-                                    "grade": "Grade",
-                                    "current_module": "Current Module",
-                                    "mentor_id": "Mentor ID",
-                                    "batch": "Batch",
-                                    "course_name": "Course",
-                                    "alert": "Alert",
-                                }
+                            category = result.get("record_category", "students")
+                            if scalar_answer is None:
+                                summary = (
+                                    f"Showing {len(records)} student record(s)."
+                                    if category == "students"
+                                    else result.get("display_answer")
+                                    or f"Found {len(records)} matching record(s)."
+                                )
+                                st.caption(summary)
+                            records_df = format_structured_records(
+                                records, category, question
                             )
                             st.dataframe(
                                 records_df,
                                 column_config={
-                                    "Weighted Attendance %": st.column_config.NumberColumn(
-                                        "Weighted Attendance %",
+                                    "Weighted Attendance (%)": st.column_config.NumberColumn(
+                                        "Weighted Attendance (%)",
                                         format="%.2f%%",
                                     ),
                                     "Grade": st.column_config.NumberColumn(
                                         "Grade",
                                         format="%.2f",
                                     ),
+                                    "Score": st.column_config.NumberColumn(
+                                        "Score",
+                                        format="%.2f",
+                                    ),
+                                    "Max Score": st.column_config.NumberColumn(
+                                        "Max Score",
+                                        format="%.2f",
+                                    ),
+                                    "Student ID": st.column_config.TextColumn(
+                                        "Student ID",
+                                        pinned=True,
+                                    ),
+                                    "Course ID": st.column_config.TextColumn(
+                                        "Course ID",
+                                        pinned=True,
+                                    ),
                                 },
                                 hide_index=True,
-                                alt="Student records matching the AI assistant query",
+                                width="stretch",
+                                alt=(
+                                    f"{category.title()} records matching the AI assistant query"
+                                ),
                             )
                         else:
                             st.info(

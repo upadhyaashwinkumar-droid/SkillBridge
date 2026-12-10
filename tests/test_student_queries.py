@@ -104,6 +104,64 @@ class TestStudentSpecificQueries(unittest.TestCase):
             float((self.engine.stu["weighted_att"] < exact_threshold).sum()),
         )
 
+    def test_student_lists_rankings_and_filters_return_actual_records(self):
+        first_student = self.engine.stu.iloc[0]
+        batch = first_student["batch"]
+        course = first_student["course_name"]
+        result = self.engine.answer(
+            f"List students in {batch} enrolled in {course}"
+        )
+        expected = self.engine.stu.loc[
+            self.engine.stu["batch"].eq(batch)
+            & self.engine.stu["course_name"].eq(course)
+        ].sort_index()
+        self.assertEqual(
+            [record["student_id"] for record in result["records"]],
+            expected.index.tolist(),
+        )
+
+        ranked = self.engine.answer("Show the top 3 students by grade")
+        expected_ranked = (
+            self.engine.stu.reset_index()
+            .sort_values(["grade", "student_id"], ascending=[False, True])
+            .head(3)
+        )
+        self.assertEqual(
+            [record["student_id"] for record in ranked["records"]],
+            expected_ranked["student_id"].tolist(),
+        )
+        self.assertEqual(
+            [record["grade"] for record in ranked["records"]],
+            [round(float(grade), 2) for grade in expected_ranked["grade"]],
+        )
+
+        highest = self.engine.answer(f"Who is the highest-grade student in {course}?")
+        expected_course = self.engine.stu[
+            self.engine.stu["course_name"].eq(course)
+        ]
+        expected_highest_id = expected_course["grade"].idxmax()
+        self.assertEqual(highest["records"][0]["student_id"], expected_highest_id)
+
+    def test_student_comparison_and_empty_lists_return_grounded_results(self):
+        student_ids = self.engine.stu.index[:2].tolist()
+        comparison = self.engine.answer(
+            f"Compare {student_ids[0]} and {student_ids[1]} by weighted attendance"
+        )
+        self.assertEqual(
+            [record["student_id"] for record in comparison["records"]],
+            student_ids,
+        )
+        self.assertEqual(
+            [record["weighted_attendance_pct"] for record in comparison["records"]],
+            self.engine.stu.loc[student_ids, "weighted_att"].round(2).tolist(),
+        )
+
+        empty = self.engine.answer(
+            "Show students with weighted attendance below 0%"
+        )
+        self.assertEqual(empty["records"], [])
+        self.assertIn("no students found", empty["display_answer"].lower())
+
     def test_counts_all_actual_alert_classifications(self):
         for code, label in ALERT_LABELS.items():
             with self.subTest(alert=label):
@@ -138,6 +196,92 @@ class TestStudentSpecificQueries(unittest.TestCase):
         mentor = self.engine.answer(f"Show details about mentor {mentor_id}")
         self.assertEqual(len(mentor["records"]), 1)
         self.assertEqual(mentor["records"][0]["mentor_id"], mentor_id)
+
+    def test_universal_records_cover_all_dataset_categories(self):
+        student_id = str(self.engine.students_df.iloc[0]["student_id"])
+        student_result = self.engine.answer(
+            f"What is the weighted attendance for {student_id}?"
+        )
+        self.assertEqual(student_result["record_category"], "students")
+        self.assertEqual(
+            [record["student_id"] for record in student_result["records"]],
+            [student_id],
+        )
+
+        course_id = str(self.engine.courses_df.iloc[0]["course_id"])
+        course_result = self.engine.answer(f"Show details for course {course_id}")
+        self.assertEqual(course_result["record_category"], "courses")
+        self.assertEqual(course_result["records"][0]["course_id"], course_id)
+
+        mentor_id = str(self.engine.mentors_df.iloc[0]["mentor_id"])
+        mentor_result = self.engine.answer(f"Show details about mentor {mentor_id}")
+        self.assertEqual(mentor_result["record_category"], "mentors")
+        self.assertEqual(mentor_result["records"][0]["mentor_id"], mentor_id)
+
+        for query, records in (
+            ("How many courses are available?", self.engine.courses_df),
+            ("How many mentors are there?", self.engine.mentors_df),
+        ):
+            with self.subTest(query=query):
+                result = self.engine.answer(query)
+                self.assertEqual(len(result["records"]), len(records))
+                self.assertEqual(result["scalar_answer"], len(records))
+
+        expected_assessments = self.engine.assessments_df[
+            self.engine.assessments_df["student_id"].eq(student_id)
+        ]
+        assessment_result = self.engine.answer(
+            f"Show assessment records for {student_id}"
+        )
+        self.assertEqual(assessment_result["record_category"], "assessments")
+        self.assertEqual(
+            assessment_result["records"],
+            expected_assessments.to_dict(orient="records"),
+        )
+
+        expected_attendance = self.engine.attendance_df[
+            self.engine.attendance_df["student_id"].eq(student_id)
+        ]
+        attendance_result = self.engine.answer(
+            f"Show attendance records for {student_id}"
+        )
+        self.assertEqual(attendance_result["record_category"], "attendance")
+        self.assertEqual(
+            attendance_result["records"],
+            expected_attendance.to_dict(orient="records"),
+        )
+
+        count_result = self.engine.answer(
+            f"How many assessments has student {student_id} completed?"
+        )
+        self.assertEqual(count_result["scalar_answer"], len(expected_assessments))
+        self.assertEqual(
+            len(count_result["records"]),
+            len(expected_assessments),
+        )
+
+    def test_grade_and_alert_filters_return_matching_student_rows(self):
+        below_threshold = self.engine.answer("Show students with grade below 50")
+        self.assertEqual(below_threshold["record_category"], "students")
+        self.assertTrue(below_threshold["records"])
+        self.assertTrue(
+            all(record["grade"] < 50 for record in below_threshold["records"])
+        )
+
+        alert_code = next(
+            code
+            for code, _ in ALERT_LABELS.items()
+            if (self.engine.stu["alert"] == code).any()
+        )
+        alert_name = ALERT_LABELS[alert_code]
+        alert_result = self.engine.answer(
+            f"List students with a {alert_name} alert"
+        )
+        self.assertEqual(alert_result["record_category"], "students")
+        self.assertTrue(alert_result["records"])
+        self.assertTrue(
+            all(record["alert"] == alert_name for record in alert_result["records"])
+        )
 
     def test_shared_metrics_match_engine_metrics(self):
         metrics = calculate_student_metrics(

@@ -14,7 +14,7 @@ It processes student records, calculates academic performance indicators, retrie
 - **Attendance Monitoring:** Computes weighted attendance and checks attendance requirements.
 - **Academic Alerts:** Identifies students who may require academic attention based on performance and attendance.
 - **Policy-Based Question Answering:** Retrieves relevant information from academic policy documents.
-- **AI Assistant:** Provides natural-language answers supported by retrieved policy documents.
+- **AI Assistant:** Provides natural-language answers supported by retrieved policy documents. Student records are displayed as sortable tables, while policy answers remain explanatory text.
 - **Interactive Dashboard:** Displays academic insights, student summaries, progress indicators, and alerts.
 
 ## Technology Stack
